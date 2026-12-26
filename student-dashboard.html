@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Student Management Dashboard</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--card:#fff;--ink:#17213f;--mute:#66708c;--line:#dde2ee;--blue:#2448b8;--red:#c0303b;--green:#187a4b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+header{background:#fff;color:var(--ink);border-bottom:1px solid var(--line);padding:14px 16px;display:flex;justify-content:space-between;align-items:center}
+main{max-width:960px;margin:auto;padding:16px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px;overflow-x:auto}
+h2{font-size:17px;margin:0 0 10px}
+input,button{font:inherit;padding:8px 10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink);max-width:100%}
+textarea,select{font:inherit;padding:8px;border-radius:6px;border:1px solid var(--line);max-width:100%}
+button{background:var(--blue);border-color:var(--blue);color:#fff;cursor:pointer}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:7px;border-bottom:1px solid var(--line);white-space:nowrap}
+td input{width:64px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:14px}
+.stats section{margin:0}.stats b{display:block;font-size:28px}
+.low{color:var(--red);font-weight:600}.ok{color:var(--green)}
+.bar{height:10px;background:var(--line);border-radius:5px;margin:2px 0 10px}.bar i{display:block;height:100%;border-radius:5px;background:var(--blue)}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+@media print{header,button{display:none}}
+#shell{display:flex;min-height:calc(100vh - 62px)}
+nav{width:200px;flex:none;border-right:1px solid var(--line);padding:12px}
+nav button{display:block;width:100%;text-align:left;margin-bottom:4px;background:#fff;color:var(--ink);border-color:transparent}
+nav button[aria-current]{background:var(--blue);color:#fff}
+main{flex:1;min-width:0;width:100%}
+.stats section{background:#f4f7ff;border-left:4px solid var(--blue)}
+[hidden]{display:none!important}
+@media(max-width:640px){#shell{display:block}nav{width:auto;display:flex;overflow-x:auto;gap:4px;border-right:0;border-bottom:1px solid var(--line)}nav button{width:auto;white-space:nowrap;margin:0}}
+@media print{nav{display:none!important}}
+</style>
+</head>
+<body>
+<header><strong>Student Management</strong><button id="out" hidden onclick="logout()">Log out</button></header>
+<div id="shell"><nav id="nav" aria-label="Menu" hidden></nav><main id="app"></main></div>
+<script type="module">
+// 1. Paste your Firebase web config here. Empty = demo mode.
+const CONFIG = { apiKey:"", authDomain:"", projectId:"", appId:"" };
+const ADMIN = "admin@demo.com";   // your admin email (also change it in the Firestore rules)
+const SUBJECTS = ["Maths","Java","DBMS"];
+const MIN = 75;                   // attendance shortage limit (%)
+
+const $ = id => document.getElementById(id);
+const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const today = new Date().toLocaleDateString("en-CA");
+let students = [], tasks = [], subs = [], leaves = [], notices = [], q = "", lowOnly = false, user = null, fb = null;
+
+const demo = {
+  students:[
+    {name:"Asha",roll:"AD01",email:"asha@demo.com",att:{"2026-12-18":true,"2026-12-19":true,"2026-12-21":true},marks:{Maths:88,Java:92,DBMS:79}},
+    {name:"Ravi",roll:"AD02",email:"ravi@demo.com",att:{"2026-12-18":true,"2026-12-19":false,"2026-12-21":false},marks:{Maths:45,Java:61,DBMS:38}}],
+  tasks:[{title:"Java mini project",due:"2026-12-24"}]
+};
+
+async function start(){
+  if(CONFIG.apiKey){
+    const base="https://www.gstatic.com/firebasejs/10.12.2/";
+    const [a,au,fs]=await Promise.all(["app","auth","firestore"].map(n=>import(`${base}firebase-${n}.js`)));
+    const app=a.initializeApp(CONFIG);
+    fb={au,fs,auth:au.getAuth(app),db:fs.getFirestore(app)};
+  } else {
+    let saved; try{saved=JSON.parse(localStorage.getItem("sms"))}catch{}
+    ({students,tasks,subs=[],leaves=[],notices=[]}=saved||demo);
+    tasks.forEach((t,i)=>t.id??="t"+i);
+  }
+  loginView();
+}
+
+function loginView(){
+  $("out").hidden=true;
+  $("app").innerHTML=`<section><h2>Admin / Student login</h2><div class="row">
+  <input id="em" type="email" placeholder="Email" aria-label="Email"><input id="pw" type="password" placeholder="Password" aria-label="Password">
+  <button onclick="login()">Log in</button></div><p id="msg" class="low"></p>
+  ${fb?"":"<p>Demo admin: admin@demo.com / admin123<br>Demo student: asha@demo.com / student123</p>"}</section>`;
+}
+
+window.login=async()=>{
+  const em=$("em").value.trim().toLowerCase(), pw=$("pw").value;
+  try{
+    if(fb){
+      await fb.au.signInWithEmailAndPassword(fb.auth,em,pw);
+      const {collection,getDocs,doc,getDoc}=fb.fs;
+      if(em===ADMIN) students=(await getDocs(collection(fb.db,"students"))).docs.map(d=>d.data());
+      else { const d=await getDoc(doc(fb.db,"students",em)); students=d.exists()?[d.data()]:[]; }
+      tasks=(await getDocs(collection(fb.db,"assignments"))).docs.map(d=>({...d.data(),id:d.id}));
+      const {query,where}=fb.fs;
+      const mine=async c=>(await getDocs(em===ADMIN?collection(fb.db,c):query(collection(fb.db,c),where("email","==",em)))).docs.map(d=>d.data());
+      subs=await mine("submissions"); leaves=await mine("leaves");
+      notices=(await getDocs(collection(fb.db,"notices"))).docs.map(d=>d.data());
+    } else {
+      const ok = em===ADMIN ? pw==="admin123" : pw==="student123" && students.some(s=>s.email===em);
+      if(!ok) throw 0;
+    }
+    user=em; render();
+  }catch(e){ $("msg").textContent="Login failed. Check the email and password."; }
+};
+window.logout=async()=>{ if(fb) await fb.au.signOut(fb.auth); user=null; loginView(); };
+
+async function save(col,id,data){
+  try{
+    if(fb){ const ref=fb.fs.doc(fb.db,col,id); data?await fb.fs.setDoc(ref,data):await fb.fs.deleteDoc(ref); }
+    else localStorage.setItem("sms",JSON.stringify({students,tasks,subs,leaves,notices}));
+  }catch(e){ if(fb){ alert("Could not save: "+e.message); return false; } }
+  return true;
+}
+
+const percent = s => { const d=Object.values(s.att); return d.length?Math.round(d.filter(Boolean).length*100/d.length):null; };
+const average = s => { const m=Object.values(s.marks); return m.length?Math.round(m.reduce((a,b)=>a+b,0)/m.length):null; };
+const show = v => v===null?"–":v+"%";
+const isLow = s => percent(s)!==null && percent(s)<MIN;
+const dueText = d => { const n=Math.round((new Date(d+"T00:00")-new Date(today+"T00:00"))/864e5);
+  return n<0?`<span class="low">Past due</span>`:n<=3?`<span class="low">${n?"Due in "+n+" day(s)":"Due today"}</span>`:`Due ${esc(d)}`; };
+const taskList = () => `<section><h2>Assignment reminders</h2>${[...tasks].sort((a,b)=>a.due.localeCompare(b.due)).map(t=>`<p>${esc(t.title)}: ${dueText(t.due)}</p>`).join("")||"<p>No assignments yet.</p>"}</section>`;
+const stat = (label,v) => `<section>${label}<b>${v}</b></section>`;
+
+const done = (e,id) => subs.some(x=>x.email===e&&x.taskId===id);
+function subView(){
+  return `<section><h2>Submissions</h2>${tasks.map(t=>{
+    if(user!==ADMIN) return `<p>${esc(t.title)}: ${done(user,t.id)?'<span class="ok">Submitted ✅</span>':`<button onclick="submitTask(${tasks.indexOf(t)})">Mark as submitted</button>`}</p>`;
+    const pending=students.filter(s=>!done(s.email,t.id)).map(s=>esc(s.name));
+    return `<p><b>${esc(t.title)}</b> (${students.length-pending.length}/${students.length})<br>Not submitted: ${pending.join(", ")||"none"}</p>`;
+  }).join("")||"<p>No assignments yet.</p>"}</section>`;
+}
+function leaveView(){
+  const form=user===ADMIN?"":`<div class="row"><input id="ld" type="date" aria-label="Leave date"><input id="lr" placeholder="Reason" aria-label="Reason"><button onclick="applyLeave()">Apply leave</button></div>`;
+  return `<section><h2>Leave requests</h2>${form}${leaves.map((l,i)=>`<p>${esc(students.find(s=>s.email===l.email)?.name||l.email)}, ${esc(l.date)}: ${esc(l.reason)} <b>${esc(l.status)}</b> ${user===ADMIN&&l.status==="Pending"?`<button onclick="decide(${i},'Approved')">Approve</button> <button onclick="decide(${i},'Rejected')">Reject</button>`:""}</p>`).join("")||"<p>No leave requests.</p>"}</section>`;
+}
+window.submitTask=async i=>{
+  const x={email:user,taskId:tasks[i].id}; subs.push(x);
+  if(!await save("submissions",user+"_"+x.taskId,x)) subs.pop();
+  render();
+};
+window.applyLeave=async()=>{
+  const l={email:user,date:$("ld").value,reason:$("lr").value.trim(),status:"Pending"};
+  if(!l.date||!l.reason||leaves.some(x=>x.email===user&&x.date===l.date)) return alert("Enter a reason and a date you have not already applied for.");
+  leaves.push(l);
+  if(!await save("leaves",user+"_"+l.date,l)) leaves.pop();
+  render();
+};
+window.decide=async(i,v)=>{
+  const l=leaves[i], old=l.status; l.status=v;
+  if(!await save("leaves",l.email+"_"+l.date,l)) l.status=old;
+  render();
+};
+
+const bar=(label,v)=>`${esc(label)}: ${show(v)}<div class="bar"><i style="width:${Number(v)||0}%"></i></div>`;
+function chartView(){
+  const avg=x=>{const m=students.map(s=>s.marks[x]).filter(v=>v!=null);return m.length?Math.round(m.reduce((a,b)=>a+b,0)/m.length):null;};
+  return `<section><h2>Attendance chart</h2>${students.map(s=>bar(s.name,percent(s))).join("")}</section><section><h2>Subject-wise average marks</h2>${SUBJECTS.map(x=>bar(x,avg(x))).join("")}</section>`;
+}
+function noticeView(){
+  const list=type=>notices.map((n,i)=>n.type!==type?"":`<p style="white-space:pre-wrap">${esc(n.text)} ${user===ADMIN?`<button onclick="removeNotice(${i})">Delete</button>`:""}</p>`).join("")||"<p>Nothing posted yet.</p>";
+  const form=user!==ADMIN?"":`<section><h2>Post an update</h2><div class="row"><select id="nt" aria-label="Type"><option>Notice</option><option>Timetable</option></select><textarea id="nx" rows="3" placeholder="Type here" aria-label="Text"></textarea><button onclick="addNotice()">Post</button></div></section>`;
+  return `${form}<section><h2>Notice board</h2>${list("Notice")}</section><section><h2>Timetable</h2>${list("Timetable")}</section>`;
+}
+window.addNotice=async()=>{
+  const n={id:String(Date.now()),type:$("nt").value,text:$("nx").value.trim()};
+  if(!n.text) return alert("Type something to post.");
+  notices.push(n);
+  if(!await save("notices",n.id,n)) notices.pop();
+  render();
+};
+window.removeNotice=async i=>{
+  if(await save("notices",notices[i].id,null)){ notices.splice(i,1); }
+  render();
+};
+window.filterRows=()=>{
+  q=$("q").value.toLowerCase(); lowOnly=$("lo").checked;
+  document.querySelectorAll("tr[data-s]").forEach(r=>r.hidden=!r.dataset.s.includes(q)||(lowOnly&&!r.dataset.low));
+};
+window.downloadCSV=()=>{
+  const cell=v=>{v=String(v??"");if(/^[=+@-]/.test(v))v="'"+v;return `"${v.replace(/"/g,'""')}"`;};
+  const rows=[["Name","Roll","Email","Attendance %",...SUBJECTS,"Average"],...students.map(s=>[s.name,s.roll,s.email,percent(s),...SUBJECTS.map(x=>s.marks[x]),average(s)])];
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob(["\ufeff"+rows.map(r=>r.map(cell).join(",")).join("\r\n")],{type:"text/csv"}));
+  a.download="student-report.csv"; a.click();
+};
+
+function render(){
+  $("out").hidden=false;
+  user===ADMIN?adminView():studentView();
+}
+
+function adminView(){
+  const rated=students.map(percent).filter(v=>v!==null);
+  $("app").innerHTML=`<div class="stats">${stat("Students",students.length)}${stat("Average attendance",show(rated.length?Math.round(rated.reduce((a,b)=>a+b,0)/rated.length):null))}${stat("Attendance shortage",students.filter(isLow).length)}${stat("Assignments",tasks.length)}</div>
+  <section><h2>Attendance and marks</h2><div class="row"><input id="q" placeholder="Search name or roll" aria-label="Search" value="${esc(q)}" oninput="filterRows()"><label><input id="lo" type="checkbox" ${lowOnly?"checked":""} onchange="filterRows()"> Shortage only</label><button onclick="downloadCSV()">Download CSV</button></div><table><tr><th>Student</th><th>Today (${today})</th><th>Attendance</th>${SUBJECTS.map(x=>`<th>${x}</th>`).join("")}<th></th></tr>
+  ${students.map((s,i)=>`<tr data-s="${esc((s.name+" "+s.roll).toLowerCase())}" data-low="${isLow(s)?1:""}"><td>${esc(s.name)}<br><small>${esc(s.roll)}</small></td>
+  <td><button onclick="mark(${i},true)">Present</button> <button onclick="mark(${i},false)">Absent</button> ${today in s.att?(s.att[today]?"✅":"❌"):""}</td>
+  <td class="${isLow(s)?"low":"ok"}">${show(percent(s))}${isLow(s)?" ⚠ Shortage":""}</td>
+  ${SUBJECTS.map((x,j)=>`<td><input type="number" min="0" max="100" aria-label="${x} marks" value="${s.marks[x]??""}" onchange="score(${i},${j},this.value)"></td>`).join("")}
+  <td><button onclick="report(${i})">Report</button> <button onclick="removeStudent(${i})">Delete</button></td></tr>`).join("")}</table></section>
+  <section><h2>Add student</h2><div class="row"><input id="n" placeholder="Name" aria-label="Name"><input id="r" placeholder="Roll number" aria-label="Roll number"><input id="e" type="email" placeholder="Email" aria-label="Student email"><button onclick="addStudent()">Add student</button></div></section>
+  <section><h2>Add assignment</h2><div class="row"><input id="t" placeholder="Title" aria-label="Title"><input id="d" type="date" aria-label="Due date"><button onclick="addTask()">Add assignment</button></div></section>${taskList()}${subView()}${leaveView()}${chartView()}${noticeView()}`;
+  filterRows();
+}
+
+function reportHTML(s){
+  const a=average(s), p=percent(s);
+  const grade=a===null?"–":a>=90?"O":a>=80?"A+":a>=70?"A":a>=60?"B+":a>=50?"B":"Needs improvement";
+  return `<section><h2>Performance report: ${esc(s.name)} (${esc(s.roll)})</h2>
+  <p class="${isLow(s)?"low":"ok"}">Attendance: ${show(p)}${isLow(s)?` ⚠ Below ${MIN}%, attend more classes`:""}</p>
+  ${SUBJECTS.map(x=>`${x}: ${s.marks[x]??"–"}<div class="bar"><i style="width:${Number(s.marks[x])||0}%"></i></div>`).join("")}
+  <p>Average: <b>${show(a)}</b>, grade: <b>${grade}</b></p><button onclick="print()">Print report</button></section>`;
+}
+function studentView(){
+  const s=students.find(s=>s.email===user);
+  $("app").innerHTML=(s?reportHTML(s):"<section>No student record for this email. Ask your admin to add it.</section>")+taskList()+(s?`<section><h2>Attendance chart</h2>${bar("Your attendance",percent(s))}</section>`+subView()+leaveView()+noticeView():"");
+}
+
+window.report=i=>{ $("app").innerHTML=reportHTML(students[i])+`<button onclick="back()">Back to dashboard</button>`; };
+window.back=render;
+window.mark=(i,v)=>{ const s=students[i]; s.att[today]=v; save("students",s.email,s); render(); };
+window.score=(i,j,v)=>{ const s=students[i]; if(v==="") delete s.marks[SUBJECTS[j]]; else s.marks[SUBJECTS[j]]=Math.min(100,Math.max(0,+v)); save("students",s.email,s); render(); };
+window.addStudent=()=>{
+  const s={name:$("n").value.trim(),roll:$("r").value.trim(),email:$("e").value.trim().toLowerCase(),att:{},marks:{}};
+  if(!s.name||!s.roll||!s.email.includes("@")||s.email.includes("/")||students.some(x=>x.email===s.email)) return alert("Enter a name, roll number and a new, valid email.");
+  students.push(s); save("students",s.email,s); render();
+};
+window.removeStudent=i=>{ if(!confirm("Delete this student?")) return; const [s]=students.splice(i,1); save("students",s.email,null); render(); };
+window.addTask=()=>{
+  const t={id:String(Date.now()),title:$("t").value.trim(),due:$("d").value};
+  if(!t.title||!t.due) return alert("Enter a title and due date.");
+  tasks.push(t); save("assignments",t.id,t); render();
+};
+
+let page="Dashboard";
+const PAGES={Dashboard:["Performance report","Attendance chart","Subject-wise","Assignment reminders"],Students:["Attendance and marks","Add student"],Assignments:["Add assignment","Submissions","Assignment reminders"],Leave:["Leave requests"],"Notice board":["Post an update","Notice board","Timetable"]};
+function layout(){
+  const kids=[...$("app").children], inside=user&&kids.some(k=>k.querySelector("h2")?.textContent==="Submissions");
+  $("nav").hidden=!inside;
+  if(!inside) return;
+  const names=Object.keys(PAGES).filter(n=>user===ADMIN||n!=="Students");
+  if(!names.includes(page)) page="Dashboard";
+  $("nav").innerHTML=names.map(n=>`<button ${n===page?'aria-current="page"':""} onclick="go('${n}')">${n}</button>`).join("");
+  kids.forEach(k=>{ const title=k.querySelector("h2")?.textContent||""; k.hidden=k.classList.contains("stats")?page!=="Dashboard":!PAGES[page].some(t=>title.startsWith(t)); });
+}
+window.go=n=>{ page=n; layout(); };
+new MutationObserver(layout).observe($("app"),{childList:true});
+
+start().catch(()=>{ $("app").textContent="Could not load Firebase. Check your internet and config."; });
+</script>
+</body>
+</html>
